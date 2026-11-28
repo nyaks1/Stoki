@@ -1,0 +1,23 @@
+{
+  "name": "@stoki/sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for Stoki rules-bound stokvel policies on Solana",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test src/**/*.test.ts"
+  },
+  "keywords": ["solana", "stokvel", "sdk", "policy"],
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "dependencies": {
+    "@coral-xyz/anchor": "^0.30.0",
+    "@solana/web3.js": "^1.95.0"
+  }
+}
