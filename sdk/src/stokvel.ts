@@ -32,7 +32,7 @@ export type SendInstructions = (
 ) => Promise<string>;
 
 export interface PollarOutcome {
-  status: "success" | "pending" | "error";
+  status: "success" | "pending" | "cosign_pending" | "error";
   hash?: string;
   code?: string;
   details?: string;
@@ -434,6 +434,19 @@ export class Stokvel {
     opts?: { beneficiaryTokenAccount?: PublicKey }
   ): Promise<string> {
     const claim = await this.fetchClaim(claimId);
+    const ix = await this.buildExecuteInstruction(claim, opts);
+    return this.cfg.send([ix]);
+  }
+
+  /**
+   * Builds the payout instruction for a claim you already hold. Kept separate
+   * from `execute` so callers (and tests) can inspect it without an RPC read.
+   */
+  async buildExecuteInstruction(
+    claim: ClaimState,
+    opts?: { beneficiaryTokenAccount?: PublicKey }
+  ): Promise<TransactionInstruction> {
+    const claimId = claim.claimId;
     const [claimPda] = deriveClaimPda(
       this.program.programId,
       this.address,
@@ -455,7 +468,7 @@ export class Stokvel {
           )[0]
         : claim.beneficiary;
 
-    const ix = await (this.program.methods as any)
+    return (this.program.methods as any)
       .executePayout(new BN(claimId.toString()))
       .accounts({
         executor: this.cfg.wallet,
@@ -467,8 +480,6 @@ export class Stokvel {
         tokenProgram: TOKEN_PROGRAM_ID,
       })
       .instruction();
-
-    return this.cfg.send([ix]);
   }
 
   async fetch(): Promise<StokvelState> {
@@ -525,7 +536,11 @@ export function pollarSender(pollar: PollarLike): SendInstructions {
       );
     }
     if (!outcome.hash) {
-      throw new Error("Pollar returned no transaction signature");
+      throw new Error(
+        outcome.status === "cosign_pending"
+          ? "Pollar is waiting for the user to approve the call on their device."
+          : "Pollar returned no transaction signature"
+      );
     }
     return outcome.hash;
   };

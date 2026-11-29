@@ -1,15 +1,26 @@
 import { PublicKey } from "@solana/web3.js";
 
+/**
+ * Browser-safe little-endian u64. `Buffer` is a Node global that Next does not
+ * polyfill, so the SDK builds seed bytes with `DataView` instead.
+ */
+function u64LeBytes(value: bigint | number): Uint8Array {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(value), true);
+  return bytes;
+}
+
+function seed(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
 export function deriveStokvelPda(
   programId: PublicKey,
   authority: PublicKey,
   id: bigint | number
 ): [PublicKey, number] {
-  const idBuf = Buffer.alloc(8);
-  idBuf.writeBigUInt64LE(BigInt(id));
-
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("stokvel"), authority.toBuffer(), idBuf],
+    [seed("stokvel"), authority.toBytes(), u64LeBytes(id)],
     programId
   );
 }
@@ -19,7 +30,7 @@ export function deriveVaultPda(
   stokvelPda: PublicKey
 ): [PublicKey, number] {
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("vault"), stokvelPda.toBuffer()],
+    [seed("vault"), stokvelPda.toBytes()],
     programId
   );
 }
@@ -30,7 +41,7 @@ export function deriveMemberPda(
   member: PublicKey
 ): [PublicKey, number] {
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("member"), stokvelPda.toBuffer(), member.toBuffer()],
+    [seed("member"), stokvelPda.toBytes(), member.toBytes()],
     programId
   );
 }
@@ -40,11 +51,8 @@ export function deriveClaimPda(
   stokvelPda: PublicKey,
   claimId: bigint | number
 ): [PublicKey, number] {
-  const claimBuf = Buffer.alloc(8);
-  claimBuf.writeBigUInt64LE(BigInt(claimId));
-
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("claim"), stokvelPda.toBuffer(), claimBuf],
+    [seed("claim"), stokvelPda.toBytes(), u64LeBytes(claimId)],
     programId
   );
 }
@@ -55,7 +63,7 @@ export function deriveApprovalPda(
   member: PublicKey
 ): [PublicKey, number] {
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("approval"), claimPda.toBuffer(), member.toBuffer()],
+    [seed("approval"), claimPda.toBytes(), member.toBytes()],
     programId
   );
 }
