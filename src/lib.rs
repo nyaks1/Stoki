@@ -1,119 +1,122 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
-declare_id!("11111111111111111111111111111111");
-
-pub const MAX_APPROVERS: usize = 16;
+declare_id!("3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU"); // do not replace this
 
 #[program]
-pub mod stoki {
+pub mod stokvel {
     use super::*;
 
     pub fn create_stokvel(
         ctx: Context<CreateStokvel>,
-        stokvel_id: u64,
-        kind_code: u8,
-        contribution_raw: u64,
-        period_seconds: i64,
+        id: u64,
+        kind: StokvelKind,
+        contribution: u64,
+        period_secs: i64,
         approvals_required: u8,
-        unlock_timestamp: i64,
+        unlock_ts: i64,
     ) -> Result<()> {
-        require!(kind_code <= 3, StokiError::InvalidPolicyKind);
-        require!(contribution_raw > 0, StokiError::InvalidContribution);
-        require!(period_seconds > 0, StokiError::InvalidPeriod);
-
-        if kind_code == 1 {
-            require!(approvals_required >= 1, StokiError::InvalidQuorum);
+        require!(contribution > 0, StokvelError::InvalidPolicy);
+        require!(period_secs > 0, StokvelError::InvalidPolicy);
+        require!(approvals_required >= 1, StokvelError::InvalidPolicy);
+        if kind == StokvelKind::Savings {
+            require!(
+                unlock_ts > Clock::get()?.unix_timestamp,
+                StokvelError::InvalidPolicy
+            );
         }
-        require!(
-            (approvals_required as usize) <= MAX_APPROVERS,
-            StokiError::QuorumTooLarge
-        );
 
-        let clock = Clock::get()?;
-        let stokvel = &mut ctx.accounts.stokvel;
-        stokvel.creator = ctx.accounts.creator.key();
-        stokvel.treasurer = ctx.accounts.creator.key();
-        stokvel.mint = ctx.accounts.mint.key();
-        stokvel.vault = ctx.accounts.vault.key();
-        stokvel.stokvel_id = stokvel_id;
-        stokvel.kind_code = kind_code;
-        stokvel.contribution_raw = contribution_raw;
-        stokvel.period_seconds = period_seconds;
-        stokvel.approvals_required = approvals_required;
-        stokvel.unlock_timestamp = unlock_timestamp;
-        stokvel.created_at = clock.unix_timestamp;
-        stokvel.member_count = 1;
-        stokvel.active_cycle = 0;
-        stokvel.cycle_contributions = 0;
-        stokvel.claim_count = 0;
-        stokvel.bump = ctx.bumps.stokvel;
-        stokvel.vault_bump = ctx.bumps.vault;
+        let stokvel_key = ctx.accounts.stokvel.key();
+        let authority = ctx.accounts.authority.key();
 
-        let creator_member = &mut ctx.accounts.creator_member;
-        creator_member.stokvel = stokvel.key();
-        creator_member.member = ctx.accounts.creator.key();
-        creator_member.role = Role::Treasurer as u8;
-        creator_member.cycles_paid = 0;
-        creator_member.last_paid_cycle = 0;
-        creator_member.bump = ctx.bumps.creator_member;
+        let s = &mut ctx.accounts.stokvel;
+        s.authority = authority;
+        s.mint = ctx.accounts.mint.key();
+        s.id = id;
+        s.kind = kind;
+        s.contribution = contribution;
+        s.period_secs = period_secs;
+        s.approvals_required = approvals_required;
+        s.unlock_ts = unlock_ts;
+        s.member_count = 1;
+        s.claim_count = 0;
+        s.cycle = 0;
+        s.cycle_contributions = 0;
+        s.sealed = false;
+        s.bump = ctx.bumps.stokvel;
 
+        let m = &mut ctx.accounts.creator_member;
+        m.stokvel = stokvel_key;
+        m.wallet = authority;
+        m.role = Role::Treasurer;
+        m.index = 0;
+        m.cycles_paid = 0;
+        m.last_contributed_cycle = u32::MAX; // u32::MAX means "never contributed"
+        m.bump = ctx.bumps.creator_member;
         Ok(())
     }
 
-    pub fn register_member(
-        ctx: Context<RegisterMember>,
-        _stokvel_id: u64,
-        new_member: Pubkey,
-    ) -> Result<()> {
-        let stokvel = &mut ctx.accounts.stokvel;
-        let member_account = &mut ctx.accounts.member_account;
+    pub fn add_member(ctx: Context<AddMember>) -> Result<()> {
+        let stokvel_key = ctx.accounts.stokvel.key();
+        let s = &mut ctx.accounts.stokvel;
+        require!(!s.sealed, StokvelError::RosterSealed);
+        require!(s.member_count < u8::MAX, StokvelError::RosterFull);
+        require!(
+            ctx.accounts.new_member.key() != s.authority,
+            StokvelError::AlreadyMember
+        );
 
-        member_account.stokvel = stokvel.key();
-        member_account.member = new_member;
-        member_account.role = Role::Member as u8;
-        member_account.cycles_paid = 0;
-        member_account.last_paid_cycle = 0;
-        member_account.bump = ctx.bumps.member_account;
-
-        stokvel.member_count = stokvel
+        let m = &mut ctx.accounts.member;
+        m.stokvel = stokvel_key;
+        m.wallet = ctx.accounts.new_member.key();
+        m.role = Role::Member; // role is never caller-chosen
+        m.index = s.member_count; // turn order for rotating
+        m.cycles_paid = 0;
+        m.last_contributed_cycle = u32::MAX;
+        m.bump = ctx.bumps.member;
+        s.member_count = s
             .member_count
             .checked_add(1)
-            .ok_or(StokiError::MathOverflow)?;
+            .ok_or(StokvelError::MathOverflow)?;
+        Ok(())
+    }
 
+    /// Freeze the roster so the rotating maths can never shift under a cycle.
+    pub fn seal_roster(ctx: Context<SealRoster>) -> Result<()> {
+        let s = &mut ctx.accounts.stokvel;
+        require!(!s.sealed, StokvelError::RosterSealed);
+        require!(s.member_count >= 2, StokvelError::RosterTooSmall);
+        s.sealed = true;
         Ok(())
     }
 
     pub fn contribute(ctx: Context<Contribute>) -> Result<()> {
-        let stokvel = &mut ctx.accounts.stokvel;
-        let member_account = &mut ctx.accounts.member_account;
+        let s = &mut ctx.accounts.stokvel;
+        require!(s.sealed, StokvelError::RosterNotSealed);
 
-        let current_cycle = stokvel.active_cycle;
+        let m = &mut ctx.accounts.member;
         require!(
-            member_account.last_paid_cycle < current_cycle
-                || (current_cycle == 0 && member_account.cycles_paid == 0),
-            StokiError::AlreadyContributedThisCycle
+            m.last_contributed_cycle != s.cycle,
+            StokvelError::AlreadyContributed
         );
 
         let cpi_accounts = Transfer {
             from: ctx.accounts.member_token_account.to_account_info(),
             to: ctx.accounts.vault.to_account_info(),
-            authority: ctx.accounts.member.to_account_info(),
+            authority: ctx.accounts.wallet.to_account_info(),
         };
         let cpi_ctx = CpiContext::new(ctx.accounts.token_program.to_account_info(), cpi_accounts);
-        token::transfer(cpi_ctx, stokvel.contribution_raw)?;
+        token::transfer(cpi_ctx, s.contribution)?;
 
-        member_account.cycles_paid = member_account
+        m.cycles_paid = m
             .cycles_paid
             .checked_add(1)
-            .ok_or(StokiError::MathOverflow)?;
-        member_account.last_paid_cycle = current_cycle;
-
-        stokvel.cycle_contributions = stokvel
+            .ok_or(StokvelError::MathOverflow)?;
+        m.last_contributed_cycle = s.cycle;
+        s.cycle_contributions = s
             .cycle_contributions
             .checked_add(1)
-            .ok_or(StokiError::MathOverflow)?;
-
+            .ok_or(StokvelError::MathOverflow)?;
         Ok(())
     }
 
@@ -121,240 +124,215 @@ pub mod stoki {
         ctx: Context<ProposeClaim>,
         claim_id: u64,
         beneficiary: Pubkey,
-        amount_raw: u64,
+        amount: u64,
     ) -> Result<()> {
-        require!(amount_raw > 0, StokiError::InvalidAmount);
-        require!(beneficiary != Pubkey::default(), StokiError::InvalidBeneficiary);
+        let s = &mut ctx.accounts.stokvel;
+        require!(s.sealed, StokvelError::RosterNotSealed);
+        require!(amount > 0, StokvelError::InvalidAmount);
+        require!(beneficiary != Pubkey::default(), StokvelError::InvalidAmount);
 
-        let stokvel = &mut ctx.accounts.stokvel;
+        let vault_balance = ctx.accounts.vault.amount;
+        match s.kind {
+            StokvelKind::Rotating => {
+                let pot = s
+                    .contribution
+                    .checked_mul(s.member_count as u64)
+                    .ok_or(StokvelError::MathOverflow)?;
+                require!(amount == pot, StokvelError::WrongAmount);
+            }
+            StokvelKind::Burial | StokvelKind::Savings => {
+                require!(amount <= vault_balance, StokvelError::InsufficientVault);
+            }
+        }
+
         let claim = &mut ctx.accounts.claim;
-
-        claim.stokvel = stokvel.key();
+        claim.stokvel = s.key();
         claim.claim_id = claim_id;
-        claim.proposer = ctx.accounts.proposer.key();
         claim.beneficiary = beneficiary;
-        claim.amount_raw = amount_raw;
-        claim.approvers = Vec::new();
+        claim.amount = amount;
+        claim.approvals = 0;
         claim.executed = false;
         claim.bump = ctx.bumps.claim;
 
-        stokvel.claim_count = stokvel
+        s.claim_count = s
             .claim_count
             .checked_add(1)
-            .ok_or(StokiError::MathOverflow)?;
-
+            .ok_or(StokvelError::MathOverflow)?;
         Ok(())
     }
 
     pub fn approve_claim(ctx: Context<ApproveClaim>, _claim_id: u64) -> Result<()> {
+        // The Approval PDA is init'd here, so a second approval by the same
+        // member fails on "account already in use".
         let claim = &mut ctx.accounts.claim;
-        require!(!claim.executed, StokiError::ClaimAlreadyExecuted);
+        require!(!claim.executed, StokvelError::ClaimExecuted);
 
-        let approver_key = ctx.accounts.approver.key();
-        require!(
-            !claim.approvers.contains(&approver_key),
-            StokiError::DuplicateApproval
-        );
-        require!(
-            claim.approvers.len() < MAX_APPROVERS,
-            StokiError::TooManyApprovers
-        );
+        let approval = &mut ctx.accounts.approval;
+        approval.claim = claim.key();
+        approval.member = ctx.accounts.wallet.key();
+        approval.bump = ctx.bumps.approval;
 
-        claim.approvers.push(approver_key);
+        claim.approvals = claim
+            .approvals
+            .checked_add(1)
+            .ok_or(StokvelError::MathOverflow)?;
         Ok(())
     }
 
+    /// Permissionless: anyone may call it, but funds only move if the policy passes.
     pub fn execute_payout(ctx: Context<ExecutePayout>, _claim_id: u64) -> Result<()> {
-        let stokvel = &mut ctx.accounts.stokvel;
+        let stokvel_key = ctx.accounts.stokvel.key();
+        let s = &mut ctx.accounts.stokvel;
         let claim = &mut ctx.accounts.claim;
 
-        require!(!claim.executed, StokiError::ClaimAlreadyExecuted);
+        require!(!claim.executed, StokvelError::ClaimExecuted);
+        require!(claim.stokvel == stokvel_key, StokvelError::InvalidClaim);
+        require!(
+            ctx.accounts.vault.amount >= claim.amount,
+            StokvelError::InsufficientVault
+        );
+        require!(
+            ctx.accounts.beneficiary_token_account.mint == s.mint,
+            StokvelError::MintMismatch
+        );
         require!(
             ctx.accounts.beneficiary_token_account.owner == claim.beneficiary,
-            StokiError::BeneficiaryMismatch
-        );
-        require!(
-            ctx.accounts.beneficiary_token_account.mint == stokvel.mint,
-            StokiError::MintMismatch
-        );
-        require!(
-            ctx.accounts.vault.amount >= claim.amount_raw,
-            StokiError::InsufficientVaultBalance
+            StokvelError::BeneficiaryMismatch
         );
 
-        match stokvel.kind_code {
-            // 0 = Rotating: all members must have contributed in current cycle
-            0 => {
+        match s.kind {
+            StokvelKind::Rotating => {
                 require!(
-                    stokvel.cycle_contributions >= stokvel.member_count,
-                    StokiError::CycleContributionsIncomplete
+                    s.cycle_contributions == s.member_count,
+                    StokvelError::CycleIncomplete
                 );
-                stokvel.active_cycle = stokvel
-                    .active_cycle
-                    .checked_add(1)
-                    .ok_or(StokiError::MathOverflow)?;
-                stokvel.cycle_contributions = 0;
+
+                let (expected_member, _) = Pubkey::find_program_address(
+                    &[b"member", stokvel_key.as_ref(), claim.beneficiary.as_ref()],
+                    ctx.program_id,
+                );
+                require_keys_eq!(
+                    ctx.accounts.beneficiary_member.key(),
+                    expected_member,
+                    StokvelError::BeneficiaryMismatch
+                );
+                let bm = Account::<Member>::try_from(&ctx.accounts.beneficiary_member)?;
+                let expected_index = (s.cycle % s.member_count as u32) as u8;
+                require!(bm.index == expected_index, StokvelError::OutOfTurn);
+
+                s.cycle = s.cycle.checked_add(1).ok_or(StokvelError::MathOverflow)?;
+                s.cycle_contributions = 0;
             }
-            // 1 = Burial: requires k-of-n approvals
-            1 => {
-                let approvals = claim.approvers.len() as u8;
+            StokvelKind::Burial => {
                 require!(
-                    approvals >= stokvel.approvals_required,
-                    StokiError::InsufficientApprovals
-                );
-            }
-            // 2 = Savings, 3 = Grocery: time-locked until unlock_timestamp
-            2 | 3 => {
-                let clock = Clock::get()?;
-                require!(
-                    clock.unix_timestamp >= stokvel.unlock_timestamp,
-                    StokiError::FundsStillLocked
-                );
-                let approvals = claim.approvers.len() as u8;
-                require!(
-                    approvals >= stokvel.approvals_required,
-                    StokiError::InsufficientApprovals
+                    claim.approvals >= s.approvals_required,
+                    StokvelError::InsufficientApprovals
                 );
             }
-            _ => return Err(StokiError::InvalidPolicyKind.into()),
+            StokvelKind::Savings => {
+                require!(
+                    Clock::get()?.unix_timestamp >= s.unlock_ts,
+                    StokvelError::SavingsLocked
+                );
+                require!(
+                    claim.approvals >= s.approvals_required,
+                    StokvelError::InsufficientApprovals
+                );
+            }
         }
 
-        let stokvel_id_bytes = stokvel.stokvel_id.to_le_bytes();
-        let seeds: &[&[u8]] = &[
-            b"stokvel",
-            stokvel.creator.as_ref(),
-            stokvel_id_bytes.as_ref(),
-            &[stokvel.bump],
-        ];
+        // Copy out everything the CPI needs so the mutable borrows end here.
+        let authority = s.authority;
+        let stokvel_id = s.id;
+        let stokvel_bump = s.bump;
+        let amount = claim.amount;
+        claim.executed = true;
+
+        let id_bytes = stokvel_id.to_le_bytes();
+        let seeds: &[&[u8]] = &[b"stokvel", authority.as_ref(), &id_bytes, &[stokvel_bump]];
         let signer_seeds: &[&[&[u8]]] = &[seeds];
 
         let cpi_accounts = Transfer {
             from: ctx.accounts.vault.to_account_info(),
             to: ctx.accounts.beneficiary_token_account.to_account_info(),
-            authority: stokvel.to_account_info(),
+            authority: ctx.accounts.stokvel.to_account_info(),
         };
         let cpi_ctx = CpiContext::new_with_signer(
             ctx.accounts.token_program.to_account_info(),
             cpi_accounts,
             signer_seeds,
         );
-        token::transfer(cpi_ctx, claim.amount_raw)?;
-
-        claim.executed = true;
+        token::transfer(cpi_ctx, amount)?;
         Ok(())
     }
 }
 
-#[repr(u8)]
-pub enum Role {
-    Member = 0,
-    Treasurer = 1,
-}
-
 #[derive(Accounts)]
-#[instruction(stokvel_id: u64)]
+#[instruction(id: u64)]
 pub struct CreateStokvel<'info> {
     #[account(mut)]
-    pub creator: Signer<'info>,
-
-    #[account(
-        init,
-        payer = creator,
-        space = 8 + StokvelAccount::INIT_SPACE,
-        seeds = [b"stokvel", creator.key().as_ref(), stokvel_id.to_le_bytes().as_ref()],
-        bump
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    #[account(
-        init,
-        payer = creator,
-        token::mint = mint,
-        token::authority = stokvel,
-        seeds = [b"vault", stokvel.key().as_ref()],
-        bump
-    )]
-    pub vault: Account<'info, TokenAccount>,
-
-    #[account(
-        init,
-        payer = creator,
-        space = 8 + MemberAccount::INIT_SPACE,
-        seeds = [b"member", stokvel.key().as_ref(), creator.key().as_ref()],
-        bump
-    )]
-    pub creator_member: Account<'info, MemberAccount>,
-
+    pub authority: Signer<'info>,
     pub mint: Account<'info, Mint>,
+    #[account(init, payer = authority, space = 8 + Stokvel::INIT_SPACE,
+        seeds = [b"stokvel", authority.key().as_ref(), &id.to_le_bytes()], bump)]
+    pub stokvel: Account<'info, Stokvel>,
+    #[account(init, payer = authority, space = 8 + Member::INIT_SPACE,
+        seeds = [b"member", stokvel.key().as_ref(), authority.key().as_ref()], bump)]
+    pub creator_member: Account<'info, Member>,
+    #[account(init, payer = authority,
+        seeds = [b"vault", stokvel.key().as_ref()], bump,
+        token::mint = mint, token::authority = stokvel)]
+    pub vault: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
-    pub rent: Sysvar<'info, Rent>,
 }
 
 #[derive(Accounts)]
-#[instruction(stokvel_id: u64, new_member: Pubkey)]
-pub struct RegisterMember<'info> {
+pub struct AddMember<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
-
-    #[account(
-        mut,
-        seeds = [b"stokvel", stokvel.creator.as_ref(), stokvel_id.to_le_bytes().as_ref()],
-        bump = stokvel.bump,
-        has_one = treasurer @ StokiError::UnauthorizedTreasurer
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    /// CHECK: Verified via `has_one = treasurer` on `stokvel`
-    pub treasurer: UncheckedAccount<'info>,
-
-    #[account(
-        init,
-        payer = authority,
-        space = 8 + MemberAccount::INIT_SPACE,
-        seeds = [b"member", stokvel.key().as_ref(), new_member.as_ref()],
-        bump
-    )]
-    pub member_account: Account<'info, MemberAccount>,
-
+    #[account(mut, has_one = authority)]
+    pub stokvel: Account<'info, Stokvel>,
+    /// CHECK: only its public key is used
+    pub new_member: UncheckedAccount<'info>,
+    #[account(init, payer = authority, space = 8 + Member::INIT_SPACE,
+        seeds = [b"member", stokvel.key().as_ref(), new_member.key().as_ref()], bump)]
+    pub member: Account<'info, Member>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SealRoster<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut, has_one = authority,
+        seeds = [b"stokvel", stokvel.authority.as_ref(), &stokvel.id.to_le_bytes()],
+        bump = stokvel.bump)]
+    pub stokvel: Account<'info, Stokvel>,
 }
 
 #[derive(Accounts)]
 pub struct Contribute<'info> {
     #[account(mut)]
-    pub member: Signer<'info>,
-
-    #[account(
-        mut,
-        seeds = [b"member", stokvel.key().as_ref(), member.key().as_ref()],
-        bump = member_account.bump,
-        constraint = member_account.member == member.key() @ StokiError::InvalidMember
-    )]
-    pub member_account: Account<'info, MemberAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"stokvel", stokvel.creator.as_ref(), stokvel.stokvel_id.to_le_bytes().as_ref()],
-        bump = stokvel.bump
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"vault", stokvel.key().as_ref()],
-        bump = stokvel.vault_bump,
-        constraint = vault.key() == stokvel.vault @ StokiError::InvalidVault
-    )]
+    pub wallet: Signer<'info>,
+    #[account(mut,
+        seeds = [b"stokvel", stokvel.authority.as_ref(), &stokvel.id.to_le_bytes()],
+        bump = stokvel.bump)]
+    pub stokvel: Account<'info, Stokvel>,
+    #[account(mut,
+        seeds = [b"member", stokvel.key().as_ref(), wallet.key().as_ref()],
+        bump = member.bump,
+        constraint = member.wallet == wallet.key() @ StokvelError::Unauthorized)]
+    pub member: Account<'info, Member>,
+    #[account(mut,
+        seeds = [b"vault", stokvel.key().as_ref()], bump,
+        constraint = vault.mint == stokvel.mint @ StokvelError::MintMismatch,
+        constraint = vault.owner == stokvel.key() @ StokvelError::InvalidVault)]
     pub vault: Account<'info, TokenAccount>,
-
-    #[account(
-        mut,
-        constraint = member_token_account.owner == member.key() @ StokiError::InvalidTokenOwner,
-        constraint = member_token_account.mint == stokvel.mint @ StokiError::MintMismatch
-    )]
+    #[account(mut,
+        constraint = member_token_account.mint == stokvel.mint @ StokvelError::MintMismatch,
+        constraint = member_token_account.owner == wallet.key() @ StokvelError::Unauthorized)]
     pub member_token_account: Account<'info, TokenAccount>,
-
     pub token_program: Program<'info, Token>,
 }
 
@@ -363,188 +341,182 @@ pub struct Contribute<'info> {
 pub struct ProposeClaim<'info> {
     #[account(mut)]
     pub proposer: Signer<'info>,
-
     #[account(
         seeds = [b"member", stokvel.key().as_ref(), proposer.key().as_ref()],
         bump = proposer_member.bump,
-        constraint = proposer_member.member == proposer.key() @ StokiError::InvalidMember
-    )]
-    pub proposer_member: Account<'info, MemberAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"stokvel", stokvel.creator.as_ref(), stokvel.stokvel_id.to_le_bytes().as_ref()],
-        bump = stokvel.bump
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    #[account(
-        init,
-        payer = proposer,
-        space = 8 + ClaimAccount::INIT_SPACE,
-        seeds = [b"claim", stokvel.key().as_ref(), claim_id.to_le_bytes().as_ref()],
-        bump
-    )]
-    pub claim: Account<'info, ClaimAccount>,
-
+        constraint = proposer_member.wallet == proposer.key() @ StokvelError::Unauthorized)]
+    pub proposer_member: Account<'info, Member>,
+    #[account(mut,
+        seeds = [b"stokvel", stokvel.authority.as_ref(), &stokvel.id.to_le_bytes()],
+        bump = stokvel.bump)]
+    pub stokvel: Account<'info, Stokvel>,
+    #[account(seeds = [b"vault", stokvel.key().as_ref()], bump,
+        constraint = vault.mint == stokvel.mint @ StokvelError::MintMismatch)]
+    pub vault: Account<'info, TokenAccount>,
+    #[account(init, payer = proposer, space = 8 + Claim::INIT_SPACE,
+        seeds = [b"claim", stokvel.key().as_ref(), &claim_id.to_le_bytes()], bump)]
+    pub claim: Account<'info, Claim>,
     pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
 #[instruction(claim_id: u64)]
 pub struct ApproveClaim<'info> {
-    pub approver: Signer<'info>,
-
+    #[account(mut)]
+    pub wallet: Signer<'info>,
     #[account(
-        seeds = [b"member", stokvel.key().as_ref(), approver.key().as_ref()],
+        seeds = [b"member", stokvel.key().as_ref(), wallet.key().as_ref()],
         bump = approver_member.bump,
-        constraint = approver_member.member == approver.key() @ StokiError::InvalidMember
-    )]
-    pub approver_member: Account<'info, MemberAccount>,
-
+        constraint = approver_member.wallet == wallet.key() @ StokvelError::Unauthorized)]
+    pub approver_member: Account<'info, Member>,
     #[account(
-        seeds = [b"stokvel", stokvel.creator.as_ref(), stokvel.stokvel_id.to_le_bytes().as_ref()],
-        bump = stokvel.bump
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"claim", stokvel.key().as_ref(), claim_id.to_le_bytes().as_ref()],
+        seeds = [b"stokvel", stokvel.authority.as_ref(), &stokvel.id.to_le_bytes()],
+        bump = stokvel.bump)]
+    pub stokvel: Account<'info, Stokvel>,
+    #[account(mut,
+        seeds = [b"claim", stokvel.key().as_ref(), &claim_id.to_le_bytes()],
         bump = claim.bump,
-        constraint = claim.stokvel == stokvel.key() @ StokiError::ClaimStokvelMismatch
-    )]
-    pub claim: Account<'info, ClaimAccount>,
+        constraint = claim.stokvel == stokvel.key() @ StokvelError::InvalidClaim)]
+    pub claim: Account<'info, Claim>,
+    #[account(init, payer = wallet, space = 8 + Approval::INIT_SPACE,
+        seeds = [b"approval", claim.key().as_ref(), wallet.key().as_ref()], bump)]
+    pub approval: Account<'info, Approval>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
 #[instruction(claim_id: u64)]
 pub struct ExecutePayout<'info> {
-    /// Permissionless caller—policy rules govern whether funds move
+    /// Permissionless caller — the policy decides whether funds move.
     pub executor: Signer<'info>,
-
-    #[account(
-        mut,
-        seeds = [b"stokvel", stokvel.creator.as_ref(), stokvel.stokvel_id.to_le_bytes().as_ref()],
-        bump = stokvel.bump
-    )]
-    pub stokvel: Account<'info, StokvelAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"claim", stokvel.key().as_ref(), claim_id.to_le_bytes().as_ref()],
+    #[account(mut,
+        seeds = [b"stokvel", stokvel.authority.as_ref(), &stokvel.id.to_le_bytes()],
+        bump = stokvel.bump)]
+    pub stokvel: Account<'info, Stokvel>,
+    #[account(mut,
+        seeds = [b"claim", stokvel.key().as_ref(), &claim_id.to_le_bytes()],
         bump = claim.bump,
-        constraint = claim.stokvel == stokvel.key() @ StokiError::ClaimStokvelMismatch
-    )]
-    pub claim: Account<'info, ClaimAccount>,
-
-    #[account(
-        mut,
-        seeds = [b"vault", stokvel.key().as_ref()],
-        bump = stokvel.vault_bump,
-        constraint = vault.key() == stokvel.vault @ StokiError::InvalidVault
-    )]
+        constraint = claim.stokvel == stokvel.key() @ StokvelError::InvalidClaim)]
+    pub claim: Account<'info, Claim>,
+    #[account(mut,
+        seeds = [b"vault", stokvel.key().as_ref()], bump,
+        constraint = vault.mint == stokvel.mint @ StokvelError::MintMismatch,
+        constraint = vault.owner == stokvel.key() @ StokvelError::InvalidVault)]
     pub vault: Account<'info, TokenAccount>,
-
     #[account(mut)]
     pub beneficiary_token_account: Account<'info, TokenAccount>,
-
+    /// CHECK: only read on Rotating payouts, where it must be the beneficiary's Member PDA.
+    /// For Burial/Savings the beneficiary may be a non-member, so this is ignored.
+    pub beneficiary_member: AccountInfo<'info>,
     pub token_program: Program<'info, Token>,
 }
 
 #[account]
 #[derive(InitSpace)]
-pub struct StokvelAccount {
-    pub creator: Pubkey,
-    pub treasurer: Pubkey,
+pub struct Stokvel {
+    pub authority: Pubkey,
     pub mint: Pubkey,
-    pub vault: Pubkey,
-    pub stokvel_id: u64,
-    pub kind_code: u8,
-    pub contribution_raw: u64,
-    pub period_seconds: i64,
+    pub id: u64,
+    pub kind: StokvelKind,
+    pub contribution: u64,
+    pub period_secs: i64,
     pub approvals_required: u8,
-    pub unlock_timestamp: i64,
-    pub created_at: i64,
-    pub member_count: u64,
-    pub active_cycle: u64,
-    pub cycle_contributions: u64,
-    pub claim_count: u64,
+    pub unlock_ts: i64,
+    pub member_count: u8,
+    pub cycle: u32,
+    pub cycle_contributions: u8,
+    pub claim_count: u32,
+    pub sealed: bool,
     pub bump: u8,
-    pub vault_bump: u8,
 }
 
 #[account]
 #[derive(InitSpace)]
-pub struct MemberAccount {
+pub struct Member {
     pub stokvel: Pubkey,
-    pub member: Pubkey,
-    pub role: u8,
-    pub cycles_paid: u64,
-    pub last_paid_cycle: u64,
+    pub wallet: Pubkey,
+    pub role: Role,
+    pub index: u8,
+    pub cycles_paid: u32,
+    pub last_contributed_cycle: u32,
     pub bump: u8,
 }
 
 #[account]
 #[derive(InitSpace)]
-pub struct ClaimAccount {
+pub struct Claim {
     pub stokvel: Pubkey,
     pub claim_id: u64,
-    pub proposer: Pubkey,
     pub beneficiary: Pubkey,
-    pub amount_raw: u64,
-    #[max_len(16)]
-    pub approvers: Vec<Pubkey>,
+    pub amount: u64,
+    pub approvals: u8,
     pub executed: bool,
     pub bump: u8,
 }
 
+#[account]
+#[derive(InitSpace)]
+pub struct Approval {
+    pub claim: Pubkey,
+    pub member: Pubkey,
+    pub bump: u8,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, InitSpace)]
+pub enum StokvelKind {
+    Rotating,
+    Burial,
+    Savings,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, InitSpace)]
+pub enum Role {
+    Member,
+    Treasurer,
+}
+
 #[error_code]
-pub enum StokiError {
-    #[msg("Invalid stokvel policy kind")]
-    InvalidPolicyKind,
-    #[msg("Contribution must be greater than zero")]
-    InvalidContribution,
-    #[msg("Period duration must be positive")]
-    InvalidPeriod,
-    #[msg("Approval threshold must be at least 1 for burial claims")]
-    InvalidQuorum,
-    #[msg("Approval threshold exceeds maximum supported approvers")]
-    QuorumTooLarge,
-    #[msg("Unauthorized treasurer")]
-    UnauthorizedTreasurer,
-    #[msg("Caller is not a registered stokvel member")]
-    InvalidMember,
-    #[msg("Member has already contributed for this cycle")]
-    AlreadyContributedThisCycle,
-    #[msg("Invalid stokvel vault account")]
-    InvalidVault,
-    #[msg("Token account owner does not match expected wallet")]
-    InvalidTokenOwner,
-    #[msg("Token mint does not match stokvel mint")]
-    MintMismatch,
-    #[msg("Claim amount must be greater than zero")]
+pub enum StokvelError {
+    #[msg("Invalid policy values")]
+    InvalidPolicy,
+    #[msg("Roster is sealed")]
+    RosterSealed,
+    #[msg("Roster is full")]
+    RosterFull,
+    #[msg("Roster is not sealed")]
+    RosterNotSealed,
+    #[msg("Roster needs at least two members")]
+    RosterTooSmall,
+    #[msg("Wallet is already a member")]
+    AlreadyMember,
+    #[msg("Caller is not a member of this stokvel")]
+    Unauthorized,
+    #[msg("Member has already contributed this cycle")]
+    AlreadyContributed,
+    #[msg("Not every member has contributed this cycle")]
+    CycleIncomplete,
+    #[msg("Invalid claim amount")]
     InvalidAmount,
-    #[msg("Beneficiary cannot be the default pubkey")]
-    InvalidBeneficiary,
+    #[msg("Rotating payout must equal one cycle's pot")]
+    WrongAmount,
     #[msg("Claim has already been executed")]
-    ClaimAlreadyExecuted,
-    #[msg("Member has already approved this claim")]
-    DuplicateApproval,
-    #[msg("Maximum number of approvers reached")]
-    TooManyApprovers,
-    #[msg("Beneficiary token account owner does not match claim beneficiary")]
-    BeneficiaryMismatch,
-    #[msg("Vault balance is lower than claim amount")]
-    InsufficientVaultBalance,
-    #[msg("Not all members have contributed in the current rotating cycle")]
-    CycleContributionsIncomplete,
-    #[msg("Required k-of-n member approvals not yet reached")]
-    InsufficientApprovals,
-    #[msg("Funds are still time-locked under the stokvel policy")]
-    FundsStillLocked,
+    ClaimExecuted,
     #[msg("Claim does not belong to this stokvel")]
-    ClaimStokvelMismatch,
+    InvalidClaim,
+    #[msg("Not enough member approvals")]
+    InsufficientApprovals,
+    #[msg("Beneficiary does not match the claim")]
+    BeneficiaryMismatch,
+    #[msg("It is not this member's turn")]
+    OutOfTurn,
+    #[msg("Token mint does not match")]
+    MintMismatch,
+    #[msg("Invalid vault")]
+    InvalidVault,
+    #[msg("Vault balance is too low")]
+    InsufficientVault,
+    #[msg("Savings pot is still locked")]
+    SavingsLocked,
     #[msg("Arithmetic overflow")]
     MathOverflow,
 }
