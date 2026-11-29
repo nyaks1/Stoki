@@ -1,44 +1,45 @@
 import { PublicKey } from "@solana/web3.js";
 
-export type StokvelKind = "rotating" | "burial" | "savings" | "grocery";
+/** Must match the `StokvelKind` enum in the program. */
+export type StokvelKind = "rotating" | "burial" | "savings";
 
 export interface StokvelPolicyInput {
   kind: StokvelKind;
-  /** Contribution amount in human token units (e.g., 100) */
+  /** Contribution amount in human token units (e.g. 100 for 100 USDC) */
   contribution: number;
-  /** Token decimals (defaults to 6; use 0 if working in integer units) */
+  /** Token decimals (defaults to 6) */
   decimals?: number;
-  /** Contribution cycle length in days (e.g., 30) */
+  /** Contribution cycle length in days */
   periodDays: number;
-  /** Required approvals (k) for claim/payout execution; defaults to 1 for pure rotating */
+  /**
+   * Required approvals for a claim. The program requires at least 1 for every
+   * kind; it is ignored for rotating payouts.
+   */
   approvalsRequired?: number;
-  /** Total expected members (n) if enforcing quorum bounds client-side */
+  /** Total expected members, used only for client-side quorum checks */
   memberCount?: number;
-  /** SPL mint address for the stokvel pot */
+  /** SPL mint for the pot */
   mint: PublicKey | string;
-  /** Optional ordered member pubkeys for rotating turn sequence */
-  rotationOrder?: Array<PublicKey | string>;
-  /** Optional unix timestamp (seconds) for time-locked savings/grocery pots */
+  /** Unix seconds; required for savings pots, must be in the future */
   unlockTimestamp?: number;
 }
 
 export interface NormalizedStokvelPolicy {
   kind: StokvelKind;
-  kindCode: number; // 0 = rotating, 1 = burial, 2 = savings, 3 = grocery
+  /** Anchor enum argument, e.g. `{ rotating: {} }` */
+  kindArg: Record<string, Record<string, never>>;
   contributionRaw: bigint;
   decimals: number;
-  periodSeconds: number;
+  periodSecs: bigint;
   approvalsRequired: number;
   mint: PublicKey;
-  rotationOrder: PublicKey[];
-  unlockTimestamp: number;
+  unlockTimestamp: bigint;
 }
 
-const KIND_TO_CODE: Record<StokvelKind, number> = {
-  rotating: 0,
-  burial: 1,
-  savings: 2,
-  grocery: 3,
+const KIND_ARG: Record<StokvelKind, Record<string, Record<string, never>>> = {
+  rotating: { rotating: {} },
+  burial: { burial: {} },
+  savings: { savings: {} },
 };
 
 export function normalizeAndValidatePolicy(
@@ -57,17 +58,10 @@ export function normalizeAndValidatePolicy(
     throw new Error("Policy error: decimals must be an integer between 0 and 18.");
   }
 
-  const approvalsRequired =
-    input.approvalsRequired ?? (input.kind === "rotating" ? 0 : 1);
-
-  if (!Number.isInteger(approvalsRequired) || approvalsRequired < 0) {
-    throw new Error("Policy error: approvalsRequired must be a non-negative integer.");
-  }
-
-  if (input.kind === "burial" && approvalsRequired < 1) {
-    throw new Error(
-      "Policy error: burial stokvels require approvalsRequired >= 1."
-    );
+  // The program rejects approvalsRequired == 0 for every kind.
+  const approvalsRequired = input.approvalsRequired ?? 1;
+  if (!Number.isInteger(approvalsRequired) || approvalsRequired < 1) {
+    throw new Error("Policy error: approvalsRequired must be at least 1.");
   }
 
   if (
@@ -80,40 +74,42 @@ export function normalizeAndValidatePolicy(
     );
   }
 
-  if (
-    (input.kind === "savings" || input.kind === "grocery") &&
-    (!input.unlockTimestamp || input.unlockTimestamp <= 0)
-  ) {
-    throw new Error(
-      `Policy error: ${input.kind} policy requires a valid future unlockTimestamp.`
-    );
+  const unlockTimestamp = input.unlockTimestamp ?? 0;
+  if (input.kind === "savings") {
+    const now = Math.floor(Date.now() / 1000);
+    if (!Number.isInteger(unlockTimestamp) || unlockTimestamp <= now) {
+      throw new Error(
+        "Policy error: savings pots require a future unlockTimestamp (unix seconds)."
+      );
+    }
   }
 
   const mint =
     typeof input.mint === "string" ? new PublicKey(input.mint) : input.mint;
 
-  const rotationOrder = (input.rotationOrder ?? []).map((member) =>
-    typeof member === "string" ? new PublicKey(member) : member
-  );
-
-  // Convert decimal contribution to raw token base units without floating-point drift
-  const [whole, frac = ""] = input.contribution.toString().split(".");
-  const paddedFrac = frac.padEnd(decimals, "0").slice(0, decimals);
-  const contributionRaw = BigInt(`${whole}${paddedFrac}`);
-
+  // `toFixed` keeps this exact (no binary floating-point drift) and is safe for
+  // realistic token amounts.
+  const contributionRaw = BigInt(input.contribution.toFixed(decimals).replace(".", ""));
   if (contributionRaw <= 0n) {
     throw new Error("Policy error: raw token contribution must be > 0.");
   }
 
   return {
     kind: input.kind,
-    kindCode: KIND_TO_CODE[input.kind],
+    kindArg: KIND_ARG[input.kind],
     contributionRaw,
     decimals,
-    periodSeconds: input.periodDays * 86_400,
+    periodSecs: BigInt(input.periodDays) * 86_400n,
     approvalsRequired,
     mint,
-    rotationOrder,
-    unlockTimestamp: input.unlockTimestamp ?? 0,
+    unlockTimestamp: BigInt(unlockTimestamp),
   };
+}
+
+export function kindFromAnchorEnum(value: Record<string, unknown>): StokvelKind {
+  const key = Object.keys(value)[0];
+  if (key === "rotating" || key === "burial" || key === "savings") {
+    return key;
+  }
+  throw new Error(`Unknown stokvel kind returned by the program: ${key}`);
 }

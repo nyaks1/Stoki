@@ -2,14 +2,14 @@ import { PublicKey } from "@solana/web3.js";
 
 export function deriveStokvelPda(
   programId: PublicKey,
-  creator: PublicKey,
-  stokvelId: bigint | number
+  authority: PublicKey,
+  id: bigint | number
 ): [PublicKey, number] {
   const idBuf = Buffer.alloc(8);
-  idBuf.writeBigUInt64LE(BigInt(stokvelId));
+  idBuf.writeBigUInt64LE(BigInt(id));
 
   return PublicKey.findProgramAddressSync(
-    [Buffer.from("stokvel"), creator.toBuffer(), idBuf],
+    [Buffer.from("stokvel"), authority.toBuffer(), idBuf],
     programId
   );
 }
@@ -45,6 +45,17 @@ export function deriveClaimPda(
 
   return PublicKey.findProgramAddressSync(
     [Buffer.from("claim"), stokvelPda.toBuffer(), claimBuf],
+    programId
+  );
+}
+
+export function deriveApprovalPda(
+  programId: PublicKey,
+  claimPda: PublicKey,
+  member: PublicKey
+): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("approval"), claimPda.toBuffer(), member.toBuffer()],
     programId
   );
 }
