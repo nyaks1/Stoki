@@ -1,4 +1,4 @@
-<!-- Before submitting: replace [PROGRAM_ID], [VIDEO_LINK] and [LIVE_DEMO_LINK] with real values. -->
+<!-- Before submitting: replace [VIDEO_LINK] and [LIVE_DEMO_LINK] with real values. -->
 
 # Stoki
 
@@ -10,7 +10,7 @@ Existing stokvel apps plug in our SDK, encode their stokvel's constitution as an
 
 | | |
 |---|---|
-| **Devnet program ID** | `[PROGRAM_ID]` ([view on Solana Explorer](https://explorer.solana.com/address/[PROGRAM_ID]?cluster=devnet)) |
+| **Devnet program ID** | `3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU` ([view on Solana Explorer](https://explorer.solana.com/address/3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU?cluster=devnet)) |
 | **Demo video (under 2 min)** | [VIDEO_LINK] |
 | **Live demo** | [LIVE_DEMO_LINK] |
 | **Repo** | [github.com/nyaks1/Stoki](https://github.com/nyaks1/Stoki) |
@@ -39,61 +39,187 @@ South African stokvels are defined by **their own constitution**: contribution s
 
 ## How it works
 
-One policy schema, several behaviours:
+One policy schema, three behaviours, all enforced by the same program:
 
 | Template | Payout rule enforced on-chain |
 |---|---|
-| **Rotating** | Pot goes to the member whose turn it is, only once all contributions for the cycle are in |
-| **Burial** | A claim is raised for a beneficiary; payout executes only after k-of-n member approvals |
-| **Savings / Grocery** | Planned, not built yet: funds locked until a set date, then released pro-rata |
+| **Rotating** | Payout must equal one full pot (`contribution × memberCount`), the cycle must be complete, and the beneficiary must be the member whose `index == cycle % memberCount` |
+| **Burial** | Any member proposes a claim for a beneficiary; `execute_payout` succeeds only after `approvals_required` distinct members approve |
+| **Savings** | Same k-of-n rule as burial, plus `clock.unix_timestamp >= unlock_ts` |
 
 **Key design rule:** the program has **no `withdraw` instruction**. `execute_payout` is permissionless and moves funds only if every policy check passes. The treasurer role can propose, but can never move funds alone.
+
+### Program surface
+
+| Instruction | Who signs | What it enforces |
+|---|---|---|
+| `create_stokvel` | creator | `contribution > 0`, `period_secs > 0`, `approvals_required >= 1`, savings unlock in the future; creator becomes member #0 with role `Treasurer` |
+| `add_member` | treasurer | roster not sealed; assigns the next `index`, which fixes the rotating turn order |
+| `seal_roster` | treasurer | at least two members; freezes the roster so the rotating maths cannot shift |
+| `contribute` | member | roster sealed; one contribution per member per cycle; transfers exactly `contribution` into the vault |
+| `propose_claim` | member | rotating claims must equal the full pot; burial/savings claims must fit the vault |
+| `approve_claim` | member | one `Approval` PDA per (claim, member), so a second approval fails at account init |
+| `execute_payout` | anyone | turn order, cycle completeness, k-of-n quorum, unlock time, mint and beneficiary checks, then a signed CPI transfer out of the vault |
 
 ## Architecture
 
 ```
-Member (wallet adapter)
+Member (Pollar wallet, Phantom, or any wallet adapter)
         |
-   TypeScript SDK : createStokvel(policy) / contribute / propose / approve / execute
+   @stoki/sdk  : createStokvel(policy) / addMember / sealRoster / contribute
+        |        / proposeClaim / approve / execute / fetch
         |
   Anchor program (Rust, Solana devnet)
-   |- Stokvel PDA   (policy: kind, amount, period, k-of-n threshold, mint)
-   |- Member PDA    (role: Member | Treasurer, cycles paid)
-   |- Vault         (token account owned by a program PDA)
+   |- Stokvel PDA   (policy: kind, contribution, period, quorum, mint, unlock_ts, cycle)
+   |- Member PDA    (role: Member | Treasurer, index = turn order, cycles paid)
+   |- Vault         (token account owned by the Stokvel PDA)
    |- Claim PDA     (beneficiary, amount, approvals, executed)
+   |- Approval PDA  (claim, member) — the duplicate-approval guard
 Off-chain: name <-> pubkey mapping, held by the integrating app (never on-chain)
 ```
 
-## Integrating the SDK (the shovel)
+## The SDK
 
 ```ts
-import { Stokvel } from "@stoki/sdk";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { Stokvel, pollarSender, STOKVEL_IDL } from "@stoki/sdk";
 
-const stokvel = await Stokvel.create(connection, wallet, {
-  kind: "burial",
-  contribution: 100,      // tokens per period
-  periodDays: 30,
-  approvalsRequired: 3,   // k-of-n for claims
+const cfg = {
+  connection: new Connection("https://api.devnet.solana.com", "confirmed"),
+  programId: new PublicKey("3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU"),
+  idl: STOKVEL_IDL,
+  wallet,                          // the signed-in wallet's public key
+  send: pollarSender(pollar),      // or anchorSender(provider)
+};
+
+// 1. Encode the constitution. The SDK validates it before it reaches the chain.
+const stokvel = await Stokvel.create({
+  ...cfg,
+  policy: {
+    kind: "rotating",
+    contribution: 10,              // 10 USDC
+    decimals: 6,
+    periodDays: 30,
+    approvalsRequired: 1,
+    memberCount: 3,
+    mint: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", // devnet USDC
+  },
 });
 
+// 2. Fix the roster, then let everyone pay in.
+await stokvel.addMember(memberTwo);
+await stokvel.addMember(memberThree);
+await stokvel.sealRoster();
 await stokvel.contribute();
-await stokvel.proposeClaim({ beneficiary, amount });
-await stokvel.approve(claimId);
-await stokvel.execute(claimId);   // only succeeds if policy checks pass
+
+// 3. Rotating payout: full pot, right beneficiary, complete cycle.
+await stokvel.proposeClaim({
+  claimId: 0,
+  beneficiary: memberTwo,
+  amountRaw: 30_000_000n,          // 30 USDC
+});
+await stokvel.execute(0);          // permissionless; the program decides
+
+// 4. Read state for your own UI.
+const { members, claims } = {
+  members: await stokvel.fetchMembers(),
+  claims: await stokvel.fetchClaims(),
+};
 ```
+
+The SDK ships `STOKVEL_IDL`, so an app never pastes a program IDL. It normalises the pre-0.30 IDL shape that Solana Playground emits (`{ defined: "Kind" }`, `"publicKey"`, implicit discriminators) into what Anchor 0.30 expects, and it injects the program ID explicitly.
+
+## Paying with Pollar
+
+The demo signs every transaction through Pollar, so a member signs in with email or Google and never handles a seed phrase. Pollar's `callProgram` is the only signing surface we need: it compiles the transaction, sets the fee payer, and signs it with the user's managed Solana wallet.
+
+```ts
+import { usePollar } from "@pollar/react";
+import { Stokvel, pollarSender, STOKVEL_IDL } from "@stoki/sdk";
+
+const { getClient, wallets } = usePollar();
+const solana = wallets.find((w) => w.chain === "SOLANA");
+
+const stokvel = await Stokvel.create({
+  connection,
+  programId,
+  idl: STOKVEL_IDL,
+  wallet: new PublicKey(solana.address),
+  send: pollarSender(getClient()),   // -> client.solana.callProgram({ instructions })
+  policy,
+});
+```
+
+`pollarSender` maps Pollar's `SubmitOutcome` onto the SDK's `send()` contract: a `success` returns the signature, `error` throws with Pollar's code and details, and `cosign_pending` is reported as "waiting for device approval" rather than silently swallowed.
+
+> **Version note.** Solana program calls (`client.solana.callProgram`) land in `@pollar/core` 0.12.1. At the time of writing the registry's `latest` is 0.12.0, which only has Solana *payments*, so `app/package.json` pins both Pollar packages to `0.12.1-rc.32`. Bump them together once 0.12.1 is stable.
+
+### Dashboard setup (click by click)
+
+1. **Create the app.** In the [Pollar dashboard](https://dashboard.pollar.xyz), create an app. Leave it in **Test mode** — Test mode is Solana devnet.
+2. **Enable Solana.** Go to **Wallets → Settings**. Under **Chains**, enable **Solana**. Set **Starting balance** to `0.05` SOL so a new social-login wallet can pay rent on the accounts `create_stokvel` opens.
+3. **Allow the program.** Go to **Wallets → Signing rules → Solana** and add a row:
+   - **Program id:** `3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU`
+   - **Instruction names:** on Test mode you can turn on **Allow every instruction**. On a live app, load the IDL and tick `create_stokvel`, `add_member`, `seal_roster`, `contribute`, `propose_claim`, `approve_claim`, `execute_payout`.
+   - **Spend limits:** add the devnet USDC mint `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` with `100000000` (100 USDC in base units), and `SOL` with `50000000` (0.05 SOL) for rent.
+   - **Pay the network fee:** on. **Also pay the rent:** off (the member's starting balance covers it).
+4. **Copy the publishable key.** **Settings → API keys → Publishable key**, then put it in `app/.env.local`:
+
+   ```bash
+   NEXT_PUBLIC_POLLAR_KEY=pub_testnet_...
+   ```
+
+5. **Fund a test wallet.** Sign in to the demo, copy the Solana address from the header, and mint devnet USDC at [faucet.circle.com](https://faucet.circle.com/) (choose Solana). The faucet creates the associated token account.
+
+**Expected refusals.** If a rule is missing, Pollar refuses before anything is signed:
+
+| Code | Fix |
+|---|---|
+| `SOLANA_PROGRAM_NO_POLICY` | Add the program row under Signing rules → Solana |
+| `SOLANA_PROGRAM_INSTRUCTION_NOT_ALLOWED` | Add the instruction, or allow every instruction on Test mode |
+| `SOLANA_PROGRAM_SPEND_EXCEEDED` | Raise the USDC or SOL spend limit for the row |
+| `SOLANA_PROGRAM_CHANGED` | The program was redeployed; confirm the new code on a live app |
+
+## The demo app
+
+`app/` is a Next.js app that walks the whole lifecycle against the deployed program:
+
+1. **Sign in** with Pollar (email, Google, or a Solana wallet adapter).
+2. **Create a stokvel.** Choose rotating / burial / savings, a USDC contribution, a cycle length, a quorum, and paste the other members' addresses. The app creates the pot, adds each member, and seals the roster.
+3. **Contribute.** Each member pays the same amount into the program-owned vault. The pot card shows `n of m paid in` for the cycle.
+4. **Take the pot.** For a rotating stokvel the app pre-fills the full pot and the member whose turn it is. `execute` is permissionless, so the treasurer does not have to be online.
+5. **Watch a rule bite.** *Demo: pay the wrong member* proposes the pot to someone out of turn and then tries to execute it. The proposal succeeds (it is only a claim); the execution is rejected on-chain with `OutOfTurn`, and the error is printed in the activity log with its Anchor error code.
+
+Because a rotating cycle needs two or more wallets, the demo expects you to sign out and sign in with a second account (a private window works) and load the same stokvel from **Created in this browser**. Any Solana wallet that Pollar supports can join the roster.
+
+## Verifying the deployed program
+
+The IDL in `idl/stokvel.json` is the single source of truth: `scripts/sync-idl.mjs` generates `sdk/src/idl.ts` from it, and the SDK normalises it at runtime.
+
+```bash
+cd sdk
+npm test              # policy, PDA and instruction-building tests, offline
+npm run verify:program  # checks the IDL against the live devnet binary
+```
+
+`verify:program` is read-only. It reads the program's `ProgramData`, checks that every account discriminator is present in the ELF, and simulates one transaction per instruction to confirm the discriminator dispatches to the expected handler (and that unknown bytes hit `InstructionFallbackNotFound`). It is how we confirmed the redeploy that introduced `seal_roster` and the claim flow.
 
 ## Security model
 
 | Attack | Result |
 |---|---|
 | Treasurer executes a payout with no approvals | Rejected by the program |
-| Same member approves twice | Rejected |
-| Non-member approves | Rejected |
+| Same member approves twice | Rejected: the `Approval` PDA is `init`, so the second one fails |
+| Non-member approves | Rejected: the `Member` PDA is derived from the signer |
 | Payout to a different beneficiary or amount than the claim | Rejected |
 | Out-of-turn rotating payout | Rejected |
+| Rotating payout smaller than the pot | Rejected (`WrongAmount`) |
+| Payout before the cycle is complete | Rejected (`CycleIncomplete`) |
+| Savings payout before `unlock_ts` | Rejected (`SavingsLocked`) |
 | Fake or mismatched PDA passed in | Rejected (seeds and bump validated) |
+| Treasurer silently rewrites the roster after contributions start | Rejected: `seal_roster` freezes it |
 
-These are covered by negative tests (`anchor test`). **Known limit:** if a k-of-n majority of members collude, they can approve a payout. The threshold is part of the stokvel's own policy, so members choose it.
+These are covered by the program's checks and by the SDK tests plus the live dispatch verification above. **Known limit:** if a k-of-n majority of members collude, they can approve a payout. The threshold is part of the stokvel's own policy, so members choose it. Rotating stokvels do not need a quorum at all: the turn order is the rule.
 
 ## Privacy and POPIA
 
@@ -111,22 +237,27 @@ git clone https://github.com/nyaks1/Stoki.git && cd Stoki
 # Program
 solana config set --url devnet
 anchor build
-anchor test                    # runs the negative security tests
 anchor deploy                  # deploys to devnet
 
 # SDK
-cd sdk && npm install && npm run build
+cd sdk && npm install && npm run build && npm test
 
 # Demo app
-cd ../app && npm install && npm run dev
+cd ../app
+cp .env.local.example .env.local   # add your Pollar publishable key
+npm install && npm run dev
 ```
 
-Get devnet SOL with `solana airdrop 2` or at https://faucet.solana.com. **Never commit keypair files.**
+Get devnet SOL with `solana airdrop 2` or at https://faucet.solana.com, and devnet USDC at https://faucet.circle.com. **Never commit keypair files.**
+
+The program ID is fixed at `3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU` in `src/lib.rs`. Redeploying to the same program ID keeps existing pots and the demo config valid.
 
 ## Limitations (honest)
 
 - Demo runs on **devnet** with a stand-in token. A retail rand stablecoin path does not exist yet: ZARU launched initially for institutional users only ([bne IntelliNews](https://www.intellinews.com/south-africa-s-zaru-stablecoin-launches-to-link-rand-with-global-digital-payments-423772/)).
 - Not audited. Not for real funds.
+- The program enforces the cycle *sequence*, not the calendar: `period_secs` is recorded and displayed, but there is no crank that opens or closes a cycle on a clock.
+- Rotating pots need every member to contribute before anyone is paid, which is the point, but it means one non-paying member stalls the cycle.
 - Stokvels holding large pots have regulatory obligations; the SDK does not replace them.
 - No provider has yet confirmed they would integrate it.
 
@@ -134,5 +265,6 @@ Get devnet SOL with `solana airdrop 2` or at https://faucet.solana.com. **Never 
 
 - **Ledger mode:** funds stay in a bank account; the SDK anchors contributions and approvals on-chain so a treasurer cannot silently rewrite the record. It detects rather than prevents, but works with SA rails today.
 - Rand on/off-ramp once a retail path exists.
-- Savings and grocery templates, arrears and penalty rules from the constitution.
+- Arrears and penalty rules from the constitution, plus grocery templates.
+- A clock-driven crank for `period_secs`, and per-cycle deadlines.
 - Third-party security review.

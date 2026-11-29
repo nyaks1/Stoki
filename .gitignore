@@ -1,0 +1,27 @@
+# Rust / Anchor build output
+target/
+.anchor/
+test-ledger/
+*.so
+
+# Keys — never commit these
+keypair.json
+*-keypair.json
+id.json
+*.json.bak
+
+# Node
+node_modules/
+dist/
+.next/
+out/
+
+# Local env
+.env
+.env.local
+.env.*.local
+
+# Editor / OS
+.DS_Store
+*.log
+*.tsbuildinfo
