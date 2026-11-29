@@ -252,6 +252,31 @@ Get devnet SOL with `solana airdrop 2` or at https://faucet.solana.com, and devn
 
 The program ID is fixed at `3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU` in `src/lib.rs`. Redeploying to the same program ID keeps existing pots and the demo config valid.
 
+### Run the demo in a browser
+
+Solana Playground (`beta.solpg.io`) is the IDE for the **program** — it builds and deploys `src/lib.rs` and lets you call instructions from its client panel. It cannot host the Next.js app. The app runs in one of three places:
+
+**Locally** (2 minutes):
+
+```bash
+cd app
+npm install
+cp .env.local.example .env.local     # paste your Pollar publishable key
+npm run dev                          # http://localhost:3000
+```
+
+**Vercel** (gives you the public `[LIVE_DEMO_LINK]`):
+
+1. Push the repo to GitHub, then **vercel.com → Add New → Project → Import** `nyaks1/Stoki`.
+2. Set **Root Directory** to `app`. Framework preset stays **Next.js**.
+3. Under **Environment Variables**, add `NEXT_PUBLIC_POLLAR_KEY` (the other values already have devnet defaults in `lib/config.ts`).
+4. **Deploy**, then add the resulting `*.vercel.app` domain to your Pollar app's allowed origin/domain setting if the dashboard asks for one.
+
+**GitHub Codespaces** (no local toolchain): open the repo in a Codespace, then run the three local commands above and forward port 3000.
+
+Either way, the demo needs the Pollar dashboard configured first (see [Dashboard setup](#dashboard-setup-click-by-click)) and a wallet funded with devnet USDC, or the first `create_stokvel` call is refused before it is signed.
+
+
 ## Limitations (honest)
 
 - Demo runs on **devnet** with a stand-in token. A retail rand stablecoin path does not exist yet: ZARU launched initially for institutional users only ([bne IntelliNews](https://www.intellinews.com/south-africa-s-zaru-stablecoin-launches-to-link-rand-with-global-digital-payments-423772/)).
