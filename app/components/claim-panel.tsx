@@ -82,7 +82,7 @@ export function ClaimPanel({
       ? cycleComplete
         ? `Full pot, and the beneficiary is member #${turn}.`
         : `Waiting for ${state.memberCount - state.cycleContributions} more contribution(s) before the pot is whole.`
-      : `The beneficiary must be named exactly; the vault must cover the amount.`;
+      : `The beneficiary must be named exactly, hold this mint already, and the vault must cover the amount.`;
 
   return (
     <div className="card">
