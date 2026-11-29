@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use anchor_lang::AccountDeserialize;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
 declare_id!("3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU"); // do not replace this
@@ -216,7 +217,19 @@ pub mod stokvel {
                     expected_member,
                     StokvelError::BeneficiaryMismatch
                 );
-                let bm = Account::<Member>::try_from(&ctx.accounts.beneficiary_member)?;
+                // Manual deserialize: `Account::try_from` cannot borrow a field
+                // out of `Context` for 'info.
+                require_keys_eq!(
+                    *ctx.accounts.beneficiary_member.owner,
+                    *ctx.program_id,
+                    StokvelError::BeneficiaryMismatch
+                );
+                let member_data = ctx
+                    .accounts
+                    .beneficiary_member
+                    .try_borrow_data()
+                    .map_err(|_| StokvelError::BeneficiaryMismatch)?;
+                let bm = Member::try_deserialize(&mut &member_data[..])?;
                 let expected_index = (s.cycle % s.member_count as u32) as u8;
                 require!(bm.index == expected_index, StokvelError::OutOfTurn);
 
