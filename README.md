@@ -11,8 +11,7 @@ Existing stokvel apps plug in our SDK, encode their stokvel's constitution as an
 | | |
 |---|---|
 | **Devnet program ID** | `3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU` ([view on Solana Explorer](https://explorer.solana.com/address/3JVzUuWfEeohApbvRRrwG8o5cSU9cNRnq8Q6YQ7mR6uU?cluster=devnet)) |
-| **Demo video (under 2 min)** | [VIDEO_LINK] |
-| **Live demo** | [LIVE_DEMO_LINK] |
+
 | **Repo** | [github.com/nyaks1/Stoki](https://github.com/nyaks1/Stoki) |
 
 ---
